@@ -3,11 +3,18 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
+import { Controller, useForm, type FieldErrors } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
 import { Loader2, Plus, X, Upload, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { slugify } from "@/utils";
 import { cn } from "@/lib/classes";
 import { Button, Input, Textarea, Select, Checkbox } from "@/components/ui";
+import {
+  productFormSchema,
+  toProductPayload,
+  type ProductFormValues,
+} from "@/lib/validation/product";
 import type { Category, ProductWithCategory } from "@/types/db";
 
 interface ProductFormProps {
@@ -15,37 +22,101 @@ interface ProductFormProps {
   product?: ProductWithCategory;
 }
 
+function firstFormError(
+  errors: FieldErrors<ProductFormValues>,
+): string | undefined {
+  for (const value of Object.values(errors)) {
+    if (!value || typeof value !== "object") continue;
+    if (
+      "message" in value &&
+      typeof value.message === "string" &&
+      value.message
+    ) {
+      return value.message;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item && typeof item === "object" && "message" in item) {
+          const message = (item as { message?: unknown }).message;
+          if (typeof message === "string" && message) return message;
+        }
+      }
+      continue;
+    }
+    if ("type" in value || "ref" in value) continue;
+    const nested = firstFormError(value as FieldErrors<ProductFormValues>);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function buildDefaults(product?: ProductWithCategory): ProductFormValues {
+  return {
+    name: product?.name ?? "",
+    description: product?.description ?? "",
+    price: product ? String(product.price) : "",
+    cost_price:
+      product?.cost_price != null ? String(product.cost_price) : "",
+    stock: product ? String(product.stock) : "",
+    category_id: product?.category_id ?? "",
+    images: product?.images ?? [],
+    features: product?.features.length ? product.features : [""],
+    is_active: product?.is_active ?? true,
+    is_featured: product?.is_featured ?? false,
+  };
+}
+
 export default function ProductForm({ categories, product }: ProductFormProps) {
   const router = useRouter();
   const isEdit = Boolean(product);
-
-  const [name, setName] = useState(product?.name ?? "");
-  const [description, setDescription] = useState(product?.description ?? "");
-  const [price, setPrice] = useState(product ? String(product.price) : "");
-  const [costPrice, setCostPrice] = useState(
-    product?.cost_price != null ? String(product.cost_price) : "",
-  );
-  const [stock, setStock] = useState(product ? String(product.stock) : "0");
-  const [categoryId, setCategoryId] = useState(product?.category_id ?? "");
-  const [features, setFeatures] = useState<string[]>(
-    product?.features.length ? product.features : [""],
-  );
-  const [images, setImages] = useState<string[]>(product?.images ?? []);
-  const [isActive, setIsActive] = useState(product?.is_active ?? true);
-  const [isFeatured, setIsFeatured] = useState(product?.is_featured ?? false);
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  const {
+    register,
+    control,
+    handleSubmit,
+    watch,
+    setValue,
+    formState: { errors },
+  } = useForm<ProductFormValues>({
+    resolver: zodResolver(productFormSchema),
+    defaultValues: buildDefaults(product),
+  });
+
+  const name = watch("name");
+  const images = watch("images");
+  const features = watch("features");
   const slug = slugify(name);
+
+  const updateFeature = (index: number, value: string) => {
+    setValue(
+      "features",
+      features.map((feature, i) => (i === index ? value : feature)),
+      { shouldDirty: true, shouldValidate: Boolean(errors.features) },
+    );
+  };
+
+  const addFeature = () => {
+    setValue("features", [...features, ""], { shouldDirty: true });
+  };
+
+  const removeFeature = (index: number) => {
+    if (features.length <= 1) {
+      setValue("features", [""], { shouldDirty: true });
+      return;
+    }
+    setValue(
+      "features",
+      features.filter((_, i) => i !== index),
+      { shouldDirty: true },
+    );
+  };
 
   const categoryOptions = [
     { value: "", label: "No category" },
     ...categories.map((c) => ({ value: c.id, label: c.name })),
   ];
-
-  const updateFeature = (index: number, value: string) => {
-    setFeatures((curr) => curr.map((f, i) => (i === index ? value : f)));
-  };
 
   const onUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -60,7 +131,7 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
       });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || "Upload failed");
-      setImages((curr) => [...curr, result.url]);
+      setValue("images", [...images, result.url], { shouldDirty: true });
       toast.success("Image uploaded");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Upload failed");
@@ -70,29 +141,20 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
     }
   };
 
-  const onSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!slug) {
+  const onInvalid = (formErrors: FieldErrors<ProductFormValues>) => {
+    const message = firstFormError(formErrors) ?? "Please fix the highlighted fields";
+    toast.error(message);
+  };
+
+  const onSubmit = async (values: ProductFormValues) => {
+    if (!slugify(values.name)) {
       toast.error("Enter a product name to generate the URL");
       return;
     }
+
     setSubmitting(true);
-
-    const payload = {
-      name,
-      slug,
-      description,
-      price: Number(price),
-      cost_price: costPrice === "" ? null : Number(costPrice),
-      stock: Number(stock),
-      images,
-      features: features.map((f) => f.trim()).filter(Boolean),
-      category_id: categoryId || null,
-      is_active: isActive,
-      is_featured: isFeatured,
-    };
-
     try {
+      const payload = toProductPayload(values);
       const res = await fetch(
         isEdit ? `/api/admin/products/${product!.id}` : "/api/admin/products",
         {
@@ -113,7 +175,11 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
   };
 
   return (
-    <form onSubmit={onSubmit} className="w-full">
+    <form
+      noValidate
+      onSubmit={handleSubmit(onSubmit, onInvalid)}
+      className="w-full"
+    >
       <div className="mb-4 flex flex-wrap items-center gap-2 sm:mb-6 sm:gap-3">
         <Button
           href="/admin/products"
@@ -140,19 +206,24 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
             <Input
               label="Name"
               required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
               placeholder="Product name"
+              error={errors.name?.message}
+              {...register("name")}
             />
+            {slug ? (
+              <p className="mt-1.5 text-xs text-white/40">
+                URL slug: <span className="text-white/55">{slug}</span>
+              </p>
+            ) : null}
             <Textarea
               label="Description"
               required
               rows={4}
               autoGrow
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
               placeholder="Short product description"
               containerClassName="mt-3 sm:mt-4"
+              error={errors.description?.message}
+              {...register("description")}
             />
           </section>
 
@@ -167,33 +238,41 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
                 type="number"
                 min="0"
                 step="1"
-                value={price}
-                onChange={(e) => setPrice(e.target.value)}
+                error={errors.price?.message}
+                {...register("price")}
               />
               <Input
                 label="Cost price (PKR)"
                 type="number"
                 min="0"
                 step="0.01"
-                value={costPrice}
-                onChange={(e) => setCostPrice(e.target.value)}
                 placeholder="Optional"
+                error={errors.cost_price?.message}
+                {...register("cost_price")}
               />
               <Input
                 label="Stock"
-                required
                 type="number"
                 min="0"
                 step="1"
-                value={stock}
-                onChange={(e) => setStock(e.target.value)}
+                placeholder="0"
+                hint="Optional — defaults to 0"
+                error={errors.stock?.message}
+                {...register("stock")}
               />
-              <Select
-                label="Category"
-                options={categoryOptions}
-                value={categoryId ?? ""}
-                onChange={setCategoryId}
-                placeholder="Select category"
+              <Controller
+                control={control}
+                name="category_id"
+                render={({ field }) => (
+                  <Select
+                    label="Category"
+                    options={categoryOptions}
+                    value={field.value}
+                    onChange={field.onChange}
+                    placeholder="Select category"
+                    error={errors.category_id?.message}
+                  />
+                )}
               />
             </div>
           </section>
@@ -203,7 +282,7 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
               <h2 className="text-sm font-medium text-white/80">Features</h2>
               <button
                 type="button"
-                onClick={() => setFeatures((curr) => [...curr, ""])}
+                onClick={addFeature}
                 className="inline-flex items-center gap-1.5 text-sm text-gold hover:text-gold-light"
               >
                 <Plus className="h-4 w-4" /> Add feature
@@ -223,9 +302,7 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
                   />
                   <button
                     type="button"
-                    onClick={() =>
-                      setFeatures((curr) => curr.filter((_, i) => i !== index))
-                    }
+                    onClick={() => removeFeature(index)}
                     aria-label="Remove feature"
                     disabled={features.length <= 1}
                     className="inline-flex h-11 w-full items-center justify-center rounded-md border border-glass-border text-white/50 hover:text-red-400 disabled:opacity-40"
@@ -236,7 +313,6 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
               ))}
             </div>
           </section>
-
         </div>
 
         <aside className="space-y-3 lg:sticky lg:top-0 lg:space-y-4">
@@ -259,7 +335,9 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
                 />
                 <button
                   type="button"
-                  onClick={() => setImages((curr) => curr.slice(1))}
+                  onClick={() =>
+                    setValue("images", images.slice(1), { shouldDirty: true })
+                  }
                   aria-label="Remove cover image"
                   className="absolute right-1.5 top-1.5 inline-flex h-6 w-6 items-center justify-center rounded-full bg-black/70 text-white hover:bg-red-500"
                 >
@@ -287,8 +365,10 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
                   <button
                     type="button"
                     onClick={() =>
-                      setImages((curr) =>
-                        curr.filter((_, i) => i !== index + 1),
+                      setValue(
+                        "images",
+                        images.filter((_, i) => i !== index + 1),
+                        { shouldDirty: true },
                       )
                     }
                     aria-label="Remove image"
@@ -339,13 +419,11 @@ export default function ProductForm({ categories, product }: ProductFormProps) {
             <div className="flex flex-col gap-3">
               <Checkbox
                 label="Active (visible in shop)"
-                checked={isActive}
-                onChange={(e) => setIsActive(e.target.checked)}
+                {...register("is_active")}
               />
               <Checkbox
                 label="Featured on homepage"
-                checked={isFeatured}
-                onChange={(e) => setIsFeatured(e.target.checked)}
+                {...register("is_featured")}
               />
             </div>
           </div>
